@@ -49,7 +49,31 @@ po/*~
 # RStudio Connect folder
 rsconnect/
 
-# compiled code 
+# compiled code
 src/*.o
 src/*.so
 src/*.dll
+
+# ---- Portfolio additions ----
+
+# Data: keep only the data dictionary
+data/*
+!data/README.md
+
+# Saved models and R objects
+*.RDS
+*.rds
+*.RData
+*.rda
+models/
+
+# Large HTML reports (the .md in reports/ is what GitHub shows)
+*.html
+
+# renv library (renv.lock is kept)
+renv/library/
+renv/staging/
+
+# macOS
+.DS_Store
+._*
