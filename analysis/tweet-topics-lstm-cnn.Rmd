@@ -1,0 +1,285 @@
+---
+title: "Tweet Topic Classification: LSTM vs 1D CNN"
+author: "Patricia Bordonaba"
+date: "2023-09-06"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: hide
+---
+
+Tweets from five Spanish accounts, one per topic (cryptocurrency, sports, nutrition, film and Madrid tourism), classified by two neural networks trained on exactly the same data: a recurrent network (LSTM) and a 1D convolutional network. Both learn their word embeddings from scratch.
+
+**Data:** `data/train_data.csv` and `data/test_data.csv`, not included in the repository (see `data/README.md`).
+
+**How to run:** `keras3` sets up its own Python environment with TensorFlow the first time it runs (reticulate 1.41 or later). Training runs on CPU in a few minutes.
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, dev.args = list(bg = "white"))
+```
+
+# 0. Libraries
+
+```{r libraries}
+# TensorFlow and R packages can each bring their own OpenMP runtime on macOS; allow both
+Sys.setenv(KMP_DUPLICATE_LIB_OK = "TRUE")
+reticulate::py_require("tensorflow")
+
+suppressPackageStartupMessages({
+  library(here)
+  library(tidyverse)
+  library(knitr)
+  library(yardstick)
+  library(keras3)
+})
+
+set_random_seed(42)
+topics <- c("cryptocurrency", "sports", "nutrition", "film", "madrid_tourism")
+```
+
+# 1. Data
+
+```{r read}
+train_raw <- read_csv(here("data", "train_data.csv"), show_col_types = FALSE)
+test_raw  <- read_csv(here("data", "test_data.csv"), show_col_types = FALSE)
+c(train = nrow(train_raw), test = nrow(test_raw))
+```
+
+Each account becomes a topic label. Accounts are sorted alphabetically (CriptoInfo, DeportesCuatro, Nutricion, SensaCine, Visita_Madrid), so the labels follow that order.
+
+```{r labels}
+account_topic <- c(CriptoInfo = "cryptocurrency", DeportesCuatro = "sports", Nutricion = "nutrition",
+                   SensaCine = "film", Visita_Madrid = "madrid_tourism")
+label_topics <- function(df) {
+  df %>% mutate(topic = factor(account_topic[screen_name], levels = topics)) %>% select(text, topic)
+}
+train_raw <- label_topics(train_raw)
+test_raw  <- label_topics(test_raw)
+count(train_raw, topic)
+```
+
+# 2. Cleaning
+
+Lower case; HTML-style emoji codes, URLs, hashtags, digits and punctuation removed; accents stripped; single letters and Spanish stop words (`stopwords-iso`) dropped. Hashtags are removed on purpose: several are account-specific (for example `#LoMásCurioso`) and would let the model recognise the account rather than the topic.
+
+```{r cleaning}
+stop_es <- stopwords::stopwords("es", source = "stopwords-iso") %>%
+  stringi::stri_trans_general("Latin-ASCII") %>% unique()
+
+clean_tweet <- function(text) {
+  text %>%
+    str_to_lower() %>%
+    str_replace_all("<.*?>", " ") %>%                    # emoji codes such as <U+0001F525>
+    str_replace_all("http\\S+", " ") %>%
+    str_replace_all("#\\S+", " ") %>%
+    stringi::stri_trans_general("Latin-ASCII") %>%       # á -> a, ñ -> n
+    str_replace_all("[^a-z]+", " ") %>%                  # digits, punctuation, symbols
+    str_replace_all("\\b[a-z]\\b", " ") %>%
+    str_split("\\s+") %>%
+    map_chr(~ paste(setdiff_keep_order(.x, stop_es), collapse = " ")) %>%
+    str_squish()
+}
+setdiff_keep_order <- function(words, drop) words[!(words %in% drop) & words != ""]
+
+train <- train_raw %>% mutate(text = clean_tweet(text)) %>% filter(text != "") %>% distinct(text, .keep_all = TRUE)
+test  <- test_raw  %>% mutate(text = clean_tweet(text)) %>% filter(text != "") %>% distinct(text, .keep_all = TRUE) %>%
+  filter(!(text %in% train$text))   # no tweet appears in both sets
+
+c(train = nrow(train), test = nrow(test))
+head(train$text, 5)
+```
+
+```{r class-balance, fig.height = 4}
+bind_rows(train = train, test = test, .id = "set") %>%
+  count(set, topic) %>%
+  group_by(set) %>% mutate(share = n / sum(n)) %>%
+  ggplot(aes(topic, share, fill = set)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(test = "grey60", train = "steelblue")) +
+  labs(title = "Tweets per topic", x = NULL, y = NULL, fill = NULL) +
+  theme_minimal()
+```
+
+Nutrition has about a third as many tweets as the other topics. The test set keeps the natural proportions; macro F1 is reported next to accuracy so the small class counts as much as the others.
+
+# 3. Text to sequences
+
+A `TextVectorization` layer learns the vocabulary from the training tweets only (5,000 most frequent words) and turns each tweet into a sequence of 40 word ids, padded with zeros.
+
+```{r vectorize}
+MAX_TOKENS <- 5000
+SEQ_LEN    <- 40
+EMBED_DIM  <- 100
+
+vectorizer <- layer_text_vectorization(max_tokens = MAX_TOKENS, output_sequence_length = SEQ_LEN)
+adapt(vectorizer, train$text)
+
+set.seed(42)
+train <- train[sample(nrow(train)), ]   # shuffle so the validation split mixes all topics
+
+x_train <- as.array(vectorizer(train$text))
+x_test  <- as.array(vectorizer(test$text))
+y_train <- as.integer(train$topic) - 1L
+y_test  <- as.integer(test$topic) - 1L
+
+length(get_vocabulary(vectorizer))
+quantile(rowSums(x_train > 0), c(0.5, 0.9, 0.99))   # words per tweet after cleaning
+```
+
+# 4. Models
+
+Both models end in a softmax over the five topics and are trained the same way: Adam, sparse categorical cross-entropy, batch size 64, 20% of the training tweets held out for validation, and early stopping on validation loss (patience 3, best weights restored). The test set is only used at the end.
+
+```{r training-helper}
+train_model <- function(model) {
+  model %>% compile(optimizer = "adam", loss = "sparse_categorical_crossentropy", metrics = "accuracy")
+  history <- model %>% fit(
+    x_train, y_train,
+    epochs = 30, batch_size = 64, validation_split = 0.2, verbose = 0,
+    callbacks = list(callback_early_stopping(monitor = "val_loss", patience = 3, restore_best_weights = TRUE))
+  )
+  list(model = model, history = history)
+}
+```
+
+## 4.1 LSTM
+
+Embedding (100 dimensions) → LSTM with 128 units (dropout and recurrent dropout 0.2) → dense layer of 64 ReLU units with L2 regularisation (0.01) → softmax.
+
+```{r lstm}
+lstm <- keras_model_sequential(input_shape = c(SEQ_LEN)) %>%
+  layer_embedding(input_dim = MAX_TOKENS, output_dim = EMBED_DIM, mask_zero = TRUE) %>%
+  layer_lstm(units = 128, dropout = 0.2, recurrent_dropout = 0.2) %>%
+  layer_dense(units = 64, activation = "relu", kernel_regularizer = regularizer_l2(0.01)) %>%
+  layer_dense(units = length(topics), activation = "softmax")
+lstm
+lstm_fit <- train_model(lstm)
+```
+
+## 4.2 1D CNN
+
+Embedding (100 dimensions) → 128 convolution filters of width 5 (ReLU) → max pooling (4) → flatten → dense layer of 32 ReLU units with L2 regularisation (0.01) → softmax.
+
+```{r cnn}
+cnn <- keras_model_sequential(input_shape = c(SEQ_LEN)) %>%
+  layer_embedding(input_dim = MAX_TOKENS, output_dim = EMBED_DIM) %>%
+  layer_conv_1d(filters = 128, kernel_size = 5, activation = "relu") %>%
+  layer_max_pooling_1d(pool_size = 4) %>%
+  layer_flatten() %>%
+  layer_dense(units = 32, activation = "relu", kernel_regularizer = regularizer_l2(0.01)) %>%
+  layer_dense(units = length(topics), activation = "softmax")
+cnn
+cnn_fit <- train_model(cnn)
+```
+
+## 4.3 Training curves
+
+```{r curves, fig.height = 6}
+curves <- bind_rows(
+  LSTM = as.data.frame(lstm_fit$history),
+  `1D CNN` = as.data.frame(cnn_fit$history),
+  .id = "model"
+) %>%
+  mutate(data = recode(data, training = "train", validation = "validation"))
+
+p_curves <- ggplot(curves, aes(epoch, value, colour = data)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1) +
+  facet_grid(metric ~ model, scales = "free_y") +
+  scale_colour_manual(values = c(train = "steelblue", validation = "darkorange")) +
+  labs(title = "Training and validation curves", x = "Epoch", y = NULL, colour = NULL) +
+  theme_minimal()
+p_curves
+
+curves %>% group_by(model) %>% summarise(epochs_trained = max(epoch))
+```
+
+# 5. Test results
+
+```{r evaluate}
+predict_topics <- function(model, x) {
+  factor(topics[max.col(predict(model, x, verbose = 0))], levels = topics)
+}
+results <- tibble(
+  truth  = test$topic,
+  LSTM   = predict_topics(lstm_fit$model, x_test),
+  `1D CNN` = predict_topics(cnn_fit$model, x_test)
+)
+
+test_metrics <- map_dfr(c("LSTM", "1D CNN"), function(m) {
+  tibble(
+    Model = m,
+    Accuracy = accuracy_vec(results$truth, results[[m]]),
+    `Macro F1` = f_meas_vec(results$truth, results[[m]], estimator = "macro"),
+    `Epochs trained` = max(filter(curves, model == m)$epoch)
+  )
+})
+kable(test_metrics, digits = 3)
+```
+
+```{r per-class}
+map_dfr(c("LSTM", "1D CNN"), function(m) {
+  tibble(Model = m, topic = topics,
+         Recall = map_dbl(topics, ~ mean(results[[m]][results$truth == .x] == .x)))
+}) %>%
+  pivot_wider(names_from = Model, values_from = Recall) %>%
+  kable(digits = 3, caption = "Recall by topic")
+```
+
+```{r confusion, fig.height = 4.5, fig.width = 10}
+plot_confusion <- function(m) {
+  autoplot(conf_mat(results, truth = truth, estimate = !!sym(m)), type = "heatmap") +
+    scale_fill_gradient(low = "white", high = "steelblue") +
+    labs(title = m) +
+    theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
+}
+p_conf_lstm <- plot_confusion("LSTM")
+p_conf_cnn  <- plot_confusion("1D CNN")
+p_conf_lstm
+p_conf_cnn
+```
+
+# 6. New tweets
+
+Six made-up tweets, cleaned the same way.
+
+```{r new-tweets}
+new_tweets <- c(
+  "Me gustaría ir a ver una película al cine de verano que hay en Plaza España",
+  "Otro año más el Barcelona en competiciones europeas quedará eliminado",
+  "He comprado entradas para ver el musical de Aladdin",
+  "Para mejorar mi salud, como dos piezas de fruta en el desayuno",
+  "Antes del Amanecer es la película que mejor explica qué significa enamorarse",
+  "Las criptomonedas siguen enganchando a los adolescentes"
+)
+x_new <- as.array(vectorizer(clean_tweet(new_tweets)))
+tibble(tweet = new_tweets,
+       LSTM = predict_topics(lstm_fit$model, x_new),
+       `1D CNN` = predict_topics(cnn_fit$model, x_new)) %>%
+  kable()
+```
+
+# 7. Figures for the README
+
+```{r save-figures}
+fig_dir <- here("figures")
+dir.create(fig_dir, showWarnings = FALSE)
+save_fig <- function(plot, file, width = 8, height = 5) {
+  ggsave(file.path(fig_dir, file), plot, width = width, height = height, dpi = 150, bg = "white")
+}
+save_fig(p_curves, "training-curves.png", width = 9, height = 6)
+save_fig(p_conf_lstm, "confusion-lstm.png", width = 6, height = 5)
+save_fig(p_conf_cnn, "confusion-cnn.png", width = 6, height = 5)
+```
+
+# 8. Session info
+
+```{r session-info}
+sessionInfo()
+```
