@@ -286,6 +286,7 @@ curves <- bind_rows(
   `1D CNN` = as.data.frame(cnn_fit$history),
   .id = "model"
 ) %>%
+  filter(!is.na(value)) %>%  # history has empty rows for epochs skipped by early stopping
   mutate(data = recode(data, training = "train", validation = "validation"))
 
 p_curves <- ggplot(curves, aes(epoch, value, colour = data)) +
@@ -307,8 +308,8 @@ curves %>% group_by(model) %>% summarise(epochs_trained = max(epoch))
     ## # A tibble: 2 × 2
     ##   model  epochs_trained
     ##   <chr>           <int>
-    ## 1 1D CNN             30
-    ## 2 LSTM               30
+    ## 1 1D CNN             28
+    ## 2 LSTM               12
 
 # 5. Test results
 
@@ -335,8 +336,8 @@ kable(test_metrics, digits = 3)
 
 | Model  | Accuracy | Macro F1 | Epochs trained |
 |:-------|---------:|---------:|---------------:|
-| LSTM   |    0.855 |    0.798 |             30 |
-| 1D CNN |    0.834 |    0.774 |             30 |
+| LSTM   |    0.855 |    0.798 |             12 |
+| 1D CNN |    0.834 |    0.774 |             28 |
 
 ``` r
 map_dfr(c("LSTM", "1D CNN"), function(m) {

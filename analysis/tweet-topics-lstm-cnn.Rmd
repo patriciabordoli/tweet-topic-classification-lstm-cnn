@@ -186,6 +186,7 @@ curves <- bind_rows(
   `1D CNN` = as.data.frame(cnn_fit$history),
   .id = "model"
 ) %>%
+  filter(!is.na(value)) %>%  # history has empty rows for epochs skipped by early stopping
   mutate(data = recode(data, training = "train", validation = "validation"))
 
 p_curves <- ggplot(curves, aes(epoch, value, colour = data)) +

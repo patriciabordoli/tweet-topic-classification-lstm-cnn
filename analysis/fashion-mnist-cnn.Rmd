@@ -115,11 +115,13 @@ cnn_fit <- train_model(cnn, x_train_img)
 
 ```{r curves, fig.height = 6}
 curves <- bind_rows(Dense = as.data.frame(dense_fit$history),
-                    CNN = as.data.frame(cnn_fit$history), .id = "model")
+                    CNN = as.data.frame(cnn_fit$history), .id = "model") %>%
+  filter(!is.na(value)) %>%  # history has empty rows for epochs skipped by early stopping
+  mutate(data = recode(data, training = "train", validation = "validation"))
 p_curves <- ggplot(curves, aes(epoch, value, colour = data)) +
   geom_line(linewidth = 0.8) + geom_point(size = 1) +
   facet_grid(metric ~ model, scales = "free_y") +
-  scale_colour_manual(values = c(training = "steelblue", validation = "darkorange")) +
+  scale_colour_manual(values = c(train = "steelblue", validation = "darkorange")) +
   labs(title = "Fashion-MNIST: training and validation curves", x = "Epoch", y = NULL, colour = NULL) +
   theme_minimal()
 p_curves
