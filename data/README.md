@@ -23,7 +23,7 @@ Both have the same two columns:
 | `Visita_Madrid` | Madrid tourism | 757 | 68 |
 | **Total** | | **3,459** | **350** |
 
-Counts are before cleaning; duplicates and tweets left empty after cleaning are removed in the analysis, as is any test tweet that also appears in the training set.
+Counts are before cleaning; duplicates and tweets left empty after cleaning are removed in the analysis, as is any test tweet that also appears in the training set. This leaves 2,602 training and 241 test tweets. Film loses the most: many of its tweets repeat the same template, so only 16 film test tweets remain.
 
 ## Fashion-MNIST
 
